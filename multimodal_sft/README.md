@@ -136,6 +136,6 @@ Submit a zip file or tarball containing:
 
 ## Questions?
 
-If you have questions about the requirements or need clarification, please reach out to [your contact information].
+If you have questions about the requirements or need clarification, please reach out to us.
 
 Good luck!
