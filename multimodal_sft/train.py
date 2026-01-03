@@ -9,7 +9,8 @@ from torch.utils.tensorboard import SummaryWriter
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional
-
+import random
+import numpy as np
 
 @dataclass
 class OptimizerConfig:
@@ -157,6 +158,15 @@ def collate_fn(batch, pad_token_id=0):
 
 
 def train():
+    # Set random seeds for reproducibility
+    seed = 42
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
     # Hyperparameters
     model_name = "Qwen/Qwen3-VL-2B-Instruct"  # Using 2B as 4B may not be available
     num_epochs = 1
@@ -164,7 +174,7 @@ def train():
     gradient_accumulation_steps = 4
     max_seq_len = 4096  # Maximum sequence length for truncation
     save_dir = "./checkpoints"
-    save_steps = 10  # Save checkpoint every N global steps
+    save_steps = 20  # Save checkpoint every N global steps
     log_steps = 1  # Print loss every N steps
     log_dir = "./logs"  # TensorBoard log directory
     dataset_name = "TIGER-Lab/VisualWebInstruct"
@@ -234,13 +244,18 @@ def train():
     # Create collate function with pad_token_id
     from functools import partial
     collate_fn_with_pad = partial(collate_fn, pad_token_id=pad_token_id)
-    
+
+    # Create generator for reproducible shuffling
+    g = torch.Generator()
+    g.manual_seed(seed)
+
     dataloader = DataLoader(
-        dataset, 
-        batch_size=batch_size, 
-        shuffle=True, 
+        dataset,
+        batch_size=batch_size,
+        shuffle=True,
         collate_fn=collate_fn_with_pad,
-        num_workers=0
+        num_workers=0,
+        generator=g
     )
     
     # Calculate total training steps and update optimizer config
