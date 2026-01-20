@@ -157,6 +157,105 @@ def collate_fn(batch, pad_token_id=0):
     return batch_dict
 
 
+class StatefulDataLoader(DataLoader):
+    """
+    A DataLoader that extends PyTorch's DataLoader with state tracking for checkpoint resumption.
+
+    This enables true checkpoint resumption without data duplication or skipping by tracking:
+    - Current position in dataset (sample-level)
+    - Shuffle order for reproducibility
+    - Epoch number
+    """
+
+    def __init__(self, dataset, batch_size, shuffle=True, collate_fn=None, generator=None, **kwargs):
+        """
+        Initialize StatefulDataLoader - extends PyTorch DataLoader.
+
+        Args:
+            dataset: PyTorch Dataset
+            batch_size: Batch size
+            shuffle: Whether to shuffle (default: True)
+            collate_fn: Collate function (default: None)
+            generator: torch.Generator for reproducible shuffling
+            **kwargs: Other DataLoader arguments
+        """
+        # Initialize parent DataLoader (but we'll override iteration)
+        super().__init__(
+            dataset,
+            batch_size=batch_size,
+            shuffle=False,  # We handle shuffling ourselves
+            collate_fn=collate_fn,
+            **kwargs
+        )
+
+        # State tracking variables
+        self._shuffle = shuffle
+        self._generator = generator if generator is not None else torch.Generator()
+        self.epoch = 0
+        self.current_index = 0
+        self.indices = None
+        self._samples_consumed = 0
+
+    def __iter__(self):
+        """Override to support resumable iteration"""
+        if self.indices is None:
+            self._initialize_epoch()
+
+        remaining_indices = self.indices[self.current_index:]
+
+        for i in range(0, len(remaining_indices), self.batch_size):
+            batch_indices = remaining_indices[i:i+self.batch_size]
+            batch = [self.dataset[idx] for idx in batch_indices]
+
+            if self.collate_fn is not None:
+                batch = self.collate_fn(batch)
+
+            self.current_index += len(batch_indices)
+            self._samples_consumed += len(batch_indices)
+            yield batch
+
+    def _initialize_epoch(self):
+        """Initialize indices for epoch with optional shuffling"""
+        self.indices = list(range(len(self.dataset)))
+        if self._shuffle:
+            rng = random.Random(self._generator.initial_seed() + self.epoch)
+            rng.shuffle(self.indices)
+
+    def state_dict(self):
+        """Save dataloader state for checkpoint"""
+        return {
+            'epoch': self.epoch,
+            'current_index': self.current_index,
+            'indices': self.indices,
+            'generator_state': self._generator.get_state(),
+            'samples_consumed': self._samples_consumed,
+        }
+
+    def load_state_dict(self, state_dict):
+        """Restore dataloader state from checkpoint"""
+        self.epoch = state_dict['epoch']
+        self.current_index = state_dict['current_index']
+        self.indices = state_dict['indices']
+        self._generator.set_state(state_dict['generator_state'])
+        self._samples_consumed = state_dict.get('samples_consumed', 0)
+
+        if self.indices is not None and len(self.indices) != len(self.dataset):
+            raise ValueError(
+                f"Loaded indices length ({len(self.indices)}) doesn't match "
+                f"dataset length ({len(self.dataset)}). Dataset may have changed."
+            )
+
+    def reset_epoch(self):
+        """Reset for new epoch"""
+        self.epoch += 1
+        self.current_index = 0
+        self.indices = None
+
+    def get_samples_consumed(self):
+        """Return total samples consumed"""
+        return self._samples_consumed
+
+
 def train():
     # Set random seeds for reproducibility
     seed = 42
@@ -249,7 +348,7 @@ def train():
     g = torch.Generator()
     g.manual_seed(seed)
 
-    dataloader = DataLoader(
+    dataloader = StatefulDataLoader(
         dataset,
         batch_size=batch_size,
         shuffle=True,
@@ -322,7 +421,13 @@ def train():
         if os.path.exists(scheduler_path):
             scheduler.load_state_dict(torch.load(scheduler_path, map_location=device))
             print("Scheduler state loaded")
-        
+
+        # Load dataloader state
+        dataloader_state_path = os.path.join(resume_from_checkpoint, "dataloader_state.pt")
+        if os.path.exists(dataloader_state_path):
+            dataloader.load_state_dict(torch.load(dataloader_state_path, map_location=device))
+            print(f"DataLoader state loaded - resuming from sample {dataloader.current_index}/{len(dataset)}")
+
         # Load training state
         training_state_path = os.path.join(resume_from_checkpoint, "training_state.pt")
         if os.path.exists(training_state_path):
@@ -381,7 +486,10 @@ def train():
                     
                     # Save scheduler state
                     torch.save(scheduler.state_dict(), os.path.join(checkpoint_path, "scheduler.pt"))
-                    
+
+                    # Save dataloader state
+                    torch.save(dataloader.state_dict(), os.path.join(checkpoint_path, "dataloader_state.pt"))
+
                     # Save training state
                     torch.save({
                         'global_step': global_step,
@@ -401,7 +509,10 @@ def train():
         
         # Log epoch-level metrics to TensorBoard
         writer.add_scalar('train/epoch_loss', avg_loss, epoch + 1)
-    
+
+        # Reset dataloader for next epoch
+        dataloader.reset_epoch()
+
     # Save final checkpoint
     checkpoint_path = os.path.join(save_dir, f"checkpoint-final-step-{global_step}")
     print(f"Saving final checkpoint to {checkpoint_path}")
@@ -414,7 +525,10 @@ def train():
     
     # Save scheduler state
     torch.save(scheduler.state_dict(), os.path.join(checkpoint_path, "scheduler.pt"))
-    
+
+    # Save dataloader state
+    torch.save(dataloader.state_dict(), os.path.join(checkpoint_path, "dataloader_state.pt"))
+
     # Save training state
     torch.save({
         'global_step': global_step,
